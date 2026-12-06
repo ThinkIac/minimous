@@ -1,0 +1,254 @@
+# minimous.proactive — loop observar → sugerir → agir (com aprovação)
+#
+# Fase 3. O Minimous observa eventos do barramento, decide se vale
+# sugerir alguma coisa e cria uma sugestão. A sugestão SÓ executa com
+# aprovação do dono, via governança (recibo v3, "uma vez / sempre",
+# ver governance.type). Sem aprovação, a ação NÃO acontece — e o
+# bloqueio fica registado no grantStore da governança.
+#
+# Regras duras deste módulo:
+# - Sem recibo, nada executa: `resolve` com 'approve' chama primeiro
+#   `requireReceipt` (injetado); se ele lançar GOVERNANCE_BLOCKED, a
+#   sugestão fica 'blocked', emite `minimous:suggestion.resolved` com
+#   outcome 'blocked' e o erro propaga — o `execute` nunca é chamado.
+# - Dedupe: cada sugestão tem uma `idempotencyKey` (evento + id do
+#   objeto que a disparou). Observar o mesmo evento duas vezes devolve
+#   a mesma sugestão, sem emitir `suggestion.created` de novo.
+# - Nada de efeito externo sem recibo: o único caminho para `execute`
+#   passa por `requireReceipt`. `execute` é injetado (no host, despacha
+#   a ação no barramento); este módulo nunca chama um pacote direto.
+# - Sugestão bloqueada pode ser retomada: depois de o dono conceder a
+#   aprovação na Shell, `resolve` com 'approve' volta a ser tentado.
+#   Só 'executed' e 'rejected' são terminais.
+#
+# Orquestração de dispositivos: ações de dispositivo
+# (`desktop-control`, `hermes`) entram pelo MESMO caminho — são
+# sugestões governadas, não controlo direto. Ver
+# `suggestDeviceAction` e `docs/contracts.md` §12. O Minimous nunca
+# reimplementa controlo de dispositivo.
+
+{randomUUID} = require 'node:crypto'
+
+EVENTS =
+  CREATED: 'minimous:suggestion.created'
+  RESOLVED: 'minimous:suggestion.resolved'
+
+SUGGESTION_STATUS =
+  PENDING: 'pending'
+  EXECUTED: 'executed'
+  REJECTED: 'rejected'
+  BLOCKED: 'blocked'
+
+DEVICE_PACKAGES =
+  DESKTOP: 'desktop-control'
+  PHONE: 'hermes'
+
+fail = (code, message) ->
+  err = new Error message
+  err.code = code
+  throw err
+
+noop = ->
+
+isNonEmptyString = (value) ->
+  typeof value is 'string' and value.trim().length > 0
+
+# Regras de observação: evento do barramento -> sugestão. Cada regra
+# diz qual ação propor (sempre uma ação que outro pacote já sabe fazer)
+# e como descrevê-la. Evento sem regra é ignorado: observar não é
+# sugerir tudo — só o que tem uma ação útil e aprovável.
+# `ref` é a referência do objeto que disparou o evento (id da tarefa,
+# do compromisso, ...); é ela que alimenta a idempotencyKey.
+RULES = [
+  {
+    trigger: 'tasks:task.created'
+    action: 'notifications:publish'
+    scope: 'tasks'
+    text: (payload) -> "Nova tarefa criada: #{payload?.title or payload?.taskId or payload?.id or 'sem título'}. Queres que eu avise o responsável?"
+    ref: (payload) -> payload?.taskId or payload?.id or payload?.title or null
+  }
+  {
+    trigger: 'tasks:task.moved'
+    action: 'notifications:publish'
+    scope: 'tasks'
+    text: (payload) -> "A tarefa #{payload?.title or payload?.taskId or payload?.id or 'sem título'} mudou de coluna. Queres que eu avise quem acompanha?"
+    ref: (payload) -> payload?.taskId or payload?.id or payload?.title or null
+  }
+  {
+    trigger: 'calendar:event.created'
+    action: 'notifications:publish'
+    scope: 'calendar'
+    text: (payload) -> "Novo compromisso: #{payload?.title or payload?.eventId or payload?.id or 'sem título'}. Queres um lembrete 30 minutos antes?"
+    ref: (payload) -> payload?.eventId or payload?.id or payload?.title or null
+  }
+  {
+    trigger: 'calendar:event.updated'
+    action: 'notifications:publish'
+    scope: 'calendar'
+    text: (payload) -> "O compromisso #{payload?.title or payload?.eventId or payload?.id or 'sem título'} foi alterado. Queres que eu avise os participantes?"
+    ref: (payload) -> payload?.eventId or payload?.id or payload?.title or null
+  }
+]
+
+createSuggestionStore = (ownerId) ->
+  fail 'PROACTIVE_OWNER_REQUIRED', 'minimous.proactive: ownerId é obrigatório.' unless isNonEmptyString ownerId
+  suggestions = new Map()
+  byKey = new Map()
+  {ownerId, suggestions, byKey}
+
+getSuggestion = (store, suggestionId) -> store.suggestions.get suggestionId
+
+listSuggestions = (store) -> [...store.suggestions.values()]
+
+listPending = (store) -> listSuggestions(store).filter (s) -> s.status is SUGGESTION_STATUS.PENDING
+
+# Cria (ou devolve, se duplicada) uma sugestão. `input`:
+# {triggerEvent, text, action, scope?, payload?, idempotencyKey?}
+# Sem `idempotencyKey`, deriva-se de triggerEvent + referência do
+# payload. A chave é o que impede a mesma sugestão de se repetir.
+suggest = (store, input = {}, deps = {}) ->
+  emit = deps.emit or noop
+  fail 'PROACTIVE_TRIGGER_REQUIRED', 'minimous.proactive: triggerEvent é obrigatório.' unless isNonEmptyString input.triggerEvent
+  fail 'PROACTIVE_TEXT_REQUIRED', 'minimous.proactive: text é obrigatório.' unless isNonEmptyString input.text
+  fail 'PROACTIVE_ACTION_REQUIRED', 'minimous.proactive: action é obrigatória.' unless isNonEmptyString input.action
+  ref = input.payload?.id or input.payload?.taskId or input.payload?.eventId or input.payload?.title or null
+  key = input.idempotencyKey or "#{input.triggerEvent}:#{ref or 'unknown'}"
+  existing = store.byKey.get key
+  return {suggestion: existing, duplicate: true} if existing
+  now = new Date().toISOString()
+  suggestion =
+    id: randomUUID()
+    ownerId: store.ownerId
+    triggerEvent: input.triggerEvent
+    text: input.text
+    action: input.action
+    scope: input.scope or null
+    payload: input.payload or null
+    idempotencyKey: key
+    status: SUGGESTION_STATUS.PENDING
+    receiptId: null
+    createdAt: now
+    updatedAt: now
+  store.suggestions.set suggestion.id, suggestion
+  store.byKey.set key, suggestion
+  emit EVENTS.CREATED,
+    ownerId: store.ownerId
+    suggestionId: suggestion.id
+    triggerEvent: input.triggerEvent
+    text: input.text
+    action: input.action
+    scope: input.scope or null
+    createdAt: now
+  {suggestion, duplicate: false}
+
+# Observa um evento do barramento. Sem regra para o evento, não há
+# sugestão (devolve null) — observar é barato, sugerir é seletivo.
+# Com regra, delega em `suggest` (com dedupe por idempotencyKey).
+observe = (store, event, deps = {}) ->
+  return null unless event and isNonEmptyString event.name
+  rule = RULES.find (r) -> r.trigger is event.name
+  return null unless rule
+  payload = event.payload or {}
+  suggest store,
+    triggerEvent: event.name
+    text: rule.text payload
+    action: rule.action
+    scope: rule.scope
+    payload: payload
+    idempotencyKey: "#{event.name}:#{rule.ref(payload) or 'unknown'}"
+  , deps
+
+# Resolve uma sugestão pendente (ou bloqueada, para retomar depois da
+# aprovação). `decision` é 'approve' ou 'reject'.
+# - 'reject': marca 'rejected', emite resolved com outcome 'rejected'.
+# - 'approve': exige recibo ANTES de executar. Sem recibo, marca
+#   'blocked', emite resolved com outcome 'blocked' e relança o erro
+#   GOVERNANCE_BLOCKED — o `execute` nunca corre. Com recibo, executa
+#   (uma vez), marca 'executed' e emite resolved com outcome
+#   'executed' e o receiptId.
+# `deps` recebe `requireReceipt` (governance.requireReceipt ligado ao
+# grantStore) e `execute` (a ação em si, injetada). Sem `execute`, nem
+# se pede o recibo: falhar cedo evita consumir uma concessão 'once'
+# para uma execução que não ia acontecer.
+resolve = (store, suggestionId, decision, deps = {}) ->
+  fail 'PROACTIVE_DECISION_REQUIRED', "minimous.proactive: decision deve ser 'approve' ou 'reject'." unless decision in ['approve', 'reject']
+  suggestion = getSuggestion store, suggestionId
+  fail 'PROACTIVE_SUGGESTION_NOT_FOUND', "minimous.proactive: sugestão não encontrada: #{suggestionId}." unless suggestion
+  fail 'PROACTIVE_ALREADY_RESOLVED', "minimous.proactive: sugestão #{suggestionId} já está #{suggestion.status}." if suggestion.status in [SUGGESTION_STATUS.EXECUTED, SUGGESTION_STATUS.REJECTED]
+  emit = deps.emit or noop
+  now = new Date().toISOString()
+  if decision is 'reject'
+    suggestion.status = SUGGESTION_STATUS.REJECTED
+    suggestion.updatedAt = now
+    emit EVENTS.RESOLVED,
+      ownerId: store.ownerId
+      suggestionId: suggestion.id
+      outcome: 'rejected'
+      receiptId: null
+      resolvedAt: now
+    return {suggestion, outcome: 'rejected', receiptId: null}
+  execute = deps.execute or null
+  fail 'PROACTIVE_NO_EXECUTOR', 'minimous.proactive: sem executor para a ação — nada executa sem um caminho de execução injetado.' unless typeof execute is 'function'
+  requireReceipt = deps.requireReceipt or null
+  fail 'PROACTIVE_NO_GOVERNANCE', 'minimous.proactive: sem governança injetada — nada executa sem recibo.' unless typeof requireReceipt is 'function'
+  try
+    receipt = await requireReceipt {action: suggestion.action, scope: suggestion.scope}
+  catch err
+    # Bloqueio registado pela governança (ver listBlocks): a ação não
+    # aconteceu. A sugestão fica 'blocked' e pode ser retomada depois
+    # de o dono aprovar — o erro propaga para quem chamou saber.
+    suggestion.status = SUGGESTION_STATUS.BLOCKED
+    suggestion.updatedAt = now
+    emit EVENTS.RESOLVED,
+      ownerId: store.ownerId
+      suggestionId: suggestion.id
+      outcome: 'blocked'
+      receiptId: null
+      resolvedAt: now
+    throw err
+  await execute suggestion, receipt
+  suggestion.status = SUGGESTION_STATUS.EXECUTED
+  suggestion.receiptId = receipt.receiptId or null
+  suggestion.updatedAt = now
+  emit EVENTS.RESOLVED,
+    ownerId: store.ownerId
+    suggestionId: suggestion.id
+    outcome: 'executed'
+    receiptId: suggestion.receiptId
+    resolvedAt: now
+  {suggestion, outcome: 'executed', receiptId: suggestion.receiptId}
+
+# Sugere uma ação de dispositivo como sugestão governada — o Minimous
+# orquestra, não controla. `input`: {device: 'desktop'|'phone', verb,
+# target?, text?, scope?, payload?}. A ação é
+# `desktop-control:<verb>` ou `hermes:<verb>`; a execução passa pelo
+# mesmo `resolve` (recibo + executor injetado). Sem `verb`, recusa.
+suggestDeviceAction = (store, input = {}, deps = {}) ->
+  device = input.device or 'desktop'
+  fail 'PROACTIVE_DEVICE_UNKNOWN', "minimous.proactive: device deve ser 'desktop' ou 'phone'." unless device in ['desktop', 'phone']
+  fail 'PROACTIVE_VERB_REQUIRED', 'minimous.proactive: verb é obrigatório (ex.: open-app, lock-screen, send-message).' unless isNonEmptyString input.verb
+  pkg = if device is 'phone' then DEVICE_PACKAGES.PHONE else DEVICE_PACKAGES.DESKTOP
+  target = input.target or device
+  suggest store,
+    triggerEvent: 'minimous:device.requested'
+    text: input.text or "Executar #{input.verb} em #{target}?"
+    action: "#{pkg}:#{input.verb}"
+    scope: input.scope or "device:#{target}"
+    payload: input.payload or {device, verb: input.verb, target}
+    idempotencyKey: input.idempotencyKey or "device:#{device}:#{input.verb}:#{target}"
+  , deps
+
+module.exports = {
+  EVENTS
+  SUGGESTION_STATUS
+  DEVICE_PACKAGES
+  RULES
+  createSuggestionStore
+  getSuggestion
+  listSuggestions
+  listPending
+  suggest
+  observe
+  resolve
+  suggestDeviceAction
+}

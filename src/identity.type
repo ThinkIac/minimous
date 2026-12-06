@@ -1,0 +1,112 @@
+# minimous.identity — dono, pessoas, relações, preferências
+#
+# Fase 0. Módulo puro: não importa 'logos', não emite eventos, não toca
+# em disco. A identidade vive na sessão default (ver session.type) e é
+# partilhada por todas as branches — é o "quem" do agente com o dono.
+#
+# Regras:
+# - Um dono por perfil (ownerId). Sem dono, não há identidade.
+# - Pessoas são entidades tipadas com relação explícita; relação fora do
+#   enum é erro, não dado silencioso.
+# - Preferências são um mapa tipado por chave conhecida; chave
+#   desconhecida é erro — preferência inventada não entra na memória.
+
+RELATIONS = ['partner', 'family', 'friend', 'colleague', 'other']
+
+PREFERENCE_KEYS = [
+  'language'
+  'timezone'
+  'briefingHour'
+  'briefingEnabled'
+  'voice'
+  'formality'
+]
+
+fail = (code, message) ->
+  err = new Error message
+  err.code = code
+  throw err
+
+isNonEmptyString = (value) ->
+  typeof value is 'string' and value.trim().length > 0
+
+createIdentity = (owner) ->
+  fail 'IDENTITY_OWNER_REQUIRED', 'minimous.identity: owner.id é obrigatório.' unless owner and isNonEmptyString owner.id
+  fail 'IDENTITY_OWNER_NAME_REQUIRED', 'minimous.identity: owner.displayName é obrigatório.' unless isNonEmptyString owner.displayName
+  {
+    version: 1
+    owner:
+      id: owner.id
+      displayName: owner.displayName
+      locale: owner.locale or 'pt-BR'
+      timezone: owner.timezone or 'America/Sao_Paulo'
+    people: []
+    preferences:
+      language: 'pt-BR'
+      timezone: owner.timezone or 'America/Sao_Paulo'
+      briefingHour: '08:30'
+      briefingEnabled: true
+      voice: null
+      formality: 'informal'
+    updatedAt: new Date().toISOString()
+  }
+
+getOwner = (identity) -> identity.owner
+
+addPerson = (identity, person) ->
+  fail 'IDENTITY_PERSON_REQUIRED', 'minimous.identity: person é obrigatório.' unless person
+  fail 'IDENTITY_PERSON_ID_REQUIRED', 'minimous.identity: person.id é obrigatório.' unless isNonEmptyString person.id
+  fail 'IDENTITY_PERSON_NAME_REQUIRED', 'minimous.identity: person.displayName é obrigatório.' unless isNonEmptyString person.displayName
+  relation = person.relation or 'other'
+  fail 'IDENTITY_RELATION_UNKNOWN', "minimous.identity: relação desconhecida: #{relation}. Relações válidas: #{RELATIONS.join ', '}." unless relation in RELATIONS
+  fail 'IDENTITY_PERSON_DUPLICATE', "minimous.identity: pessoa já existe: #{person.id}." if identity.people.some (p) -> p.id is person.id
+  entry =
+    id: person.id
+    displayName: person.displayName
+    relation: relation
+    notes: person.notes or null
+    channels: person.channels or {}
+  identity.people.push entry
+  identity.updatedAt = new Date().toISOString()
+  entry
+
+getPerson = (identity, personId) ->
+  identity.people.find (p) -> p.id is personId
+
+removePerson = (identity, personId) ->
+  index = identity.people.findIndex (p) -> p.id is personId
+  fail 'IDENTITY_PERSON_NOT_FOUND', "minimous.identity: pessoa não encontrada: #{personId}." if index is -1
+  removed = identity.people.splice(index, 1)[0]
+  identity.updatedAt = new Date().toISOString()
+  removed
+
+setPreference = (identity, key, value) ->
+  fail 'IDENTITY_PREFERENCE_UNKNOWN', "minimous.identity: preferência desconhecida: #{key}. Chaves válidas: #{PREFERENCE_KEYS.join ', '}." unless key in PREFERENCE_KEYS
+  fail 'IDENTITY_PREFERENCE_VALUE_REQUIRED', "minimous.identity: preferência #{key} não aceita valor vazio." if value is undefined
+  identity.preferences[key] = value
+  identity.updatedAt = new Date().toISOString()
+  value
+
+getPreference = (identity, key) -> identity.preferences[key]
+
+# Resumo legível da identidade — o que uma branch herda quando abre.
+# Não inclui workingContext: identidade é partilhada, contexto não.
+summarize = (identity) ->
+  {
+    owner: identity.owner
+    people: identity.people.map (p) -> {id: p.id, displayName: p.displayName, relation: p.relation}
+    preferences: identity.preferences
+  }
+
+module.exports = {
+  RELATIONS
+  PREFERENCE_KEYS
+  createIdentity
+  getOwner
+  addPerson
+  getPerson
+  removePerson
+  setPreference
+  getPreference
+  summarize
+}

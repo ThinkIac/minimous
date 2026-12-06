@@ -1,0 +1,149 @@
+# minimous.governance — aprovações "uma vez / sempre" e recibos v3
+#
+# Fase 0. O Minimous nunca executa ação com efeito externo sem recibo.
+# Este módulo é o lado do pacote no contrato de governança do Lógos:
+#
+# - A autoridade é a governança do kernel (`cognitive-governance` /
+#   Lógos #84): quando o host injeta `hostGovernance` (com
+#   `requestApproval`), a decisão é dele e o recibo vem dele.
+# - Sem host, o módulo é FAIL-CLOSED: ação sem aprovação registada é
+#   negada e fica registada como bloqueio. Nada "passa por omissão".
+# - "Uma vez" e "sempre" são concessões do dono, registadas aqui:
+#   `grantOnce` vale para a próxima execução daquela ação; `grantAlways`
+#   vale até ser revogada. Conceder é um ato do dono (via Shell), nunca
+#   do pacote — estas funções só registam o que o dono decidiu.
+#
+# Recibo v3 (o mesmo envelope do kernel, ThinkIac/ThinkIac#83/#84):
+# {version: 3, receiptId, action, scope, actor, grant: 'once'|'always',
+#  grantedAt, expiresAt|null, decisionId|null}
+#
+# Ação é identificada por `action` (ex.: 'tasks:create', 'email:send')
+# com `scope` (ex.: 'board:criacao-de-videos', 'to:joao@exemplo.com').
+# Uma concessão 'always' sem scope só vale para a ação exata; scope
+# vazio não é curinga — curinga seria permissão implícita.
+
+{randomUUID} = require 'node:crypto'
+
+RECEIPT_VERSION = 3
+
+fail = (code, message) ->
+  err = new Error message
+  err.code = code
+  throw err
+
+isNonEmptyString = (value) ->
+  typeof value is 'string' and value.trim().length > 0
+
+createGrantStore = ->
+  grants = []
+  blocks = []
+  {grants, blocks}
+
+# Regista uma concessão feita pelo dono. `grant` é 'once' ou 'always'.
+# `expiresAt` só faz sentido para 'once' com prazo; 'always' não expira
+# sozinho — só por revogação explícita.
+grant = (store, input) ->
+  fail 'GOVERNANCE_ACTION_REQUIRED', 'minimous.governance: action é obrigatória.' unless isNonEmptyString input?.action
+  fail 'GOVERNANCE_GRANT_INVALID', "minimous.governance: grant deve ser 'once' ou 'always'." unless input.grant in ['once', 'always']
+  record =
+    id: randomUUID()
+    action: input.action
+    scope: input.scope or null
+    grant: input.grant
+    actor: input.actor or 'owner'
+    grantedAt: new Date().toISOString()
+    expiresAt: input.expiresAt or null
+    decisionId: input.decisionId or null
+    used: false
+  store.grants.push record
+  record
+
+grantOnce = (store, input) -> grant store, {input..., grant: 'once'}
+
+grantAlways = (store, input) -> grant store, {input..., grant: 'always'}
+
+revoke = (store, grantId) ->
+  index = store.grants.findIndex (g) -> g.id is grantId
+  fail 'GOVERNANCE_GRANT_NOT_FOUND', "minimous.governance: concessão não encontrada: #{grantId}." if index is -1
+  store.grants.splice(index, 1)[0]
+
+listGrants = (store) -> [...store.grants]
+
+listBlocks = (store) -> [...store.blocks]
+
+matches = (record, action, scope) ->
+  return false unless record.action is action
+  return true unless record.scope
+  record.scope is scope
+
+usable = (record) ->
+  return false if record.used
+  return false if record.expiresAt and Date.parse(record.expiresAt) <= Date.now()
+  true
+
+# Verifica se há concessão válida. Concessão 'once' é consumida na
+# verificação que aprova (não na simples leitura — ver checkApproval).
+findGrant = (store, action, scope) ->
+  store.grants.find (g) -> matches(g, action, scope) and usable g
+
+checkApproval = (store, action, scope) ->
+  Boolean findGrant store, action, scope
+
+# Exige recibo antes de agir. Sem concessão válida:
+# - regista o bloqueio (auditoria: quem tentou o quê, quando);
+# - lança GOVERNANCE_BLOCKED — a ação NÃO acontece.
+# Com concessão válida, devolve o recibo v3 e consome a 'once'.
+requireReceipt = (store, input, hostGovernance) ->
+  fail 'GOVERNANCE_ACTION_REQUIRED', 'minimous.governance: action é obrigatória.' unless isNonEmptyString input?.action
+  action = input.action
+  scope = input.scope or null
+  actor = input.actor or 'owner'
+  # Se o host injeta a governança do kernel, ela decide. O recibo local
+  # só existe quando o host não está presente (modo fail-closed local).
+  if hostGovernance and typeof hostGovernance.requestApproval is 'function'
+    decision = await hostGovernance.requestApproval {action, scope, actor}
+    unless decision and decision.approved
+      block = {action, scope, actor, reason: decision?.reason or 'GOVERNANCE_DENIED', at: new Date().toISOString()}
+      store.blocks.push block
+      fail 'GOVERNANCE_BLOCKED', "minimous.governance: ação bloqueada pela governança: #{action} (#{block.reason})."
+    return decision.receipt or {
+      version: RECEIPT_VERSION
+      receiptId: decision.receiptId or randomUUID()
+      action
+      scope
+      actor
+      grant: decision.grant or 'once'
+      grantedAt: new Date().toISOString()
+      expiresAt: null
+      decisionId: decision.decisionId or null
+    }
+  record = findGrant store, action, scope
+  unless record
+    block = {action, scope, actor, reason: 'GOVERNANCE_NO_GRANT', at: new Date().toISOString()}
+    store.blocks.push block
+    fail 'GOVERNANCE_BLOCKED', "minimous.governance: ação bloqueada — sem aprovação do dono para #{action}#{if scope then " (scope #{scope})" else ''}. Peça aprovação 'uma vez' ou 'sempre' na Shell."
+  record.used = true if record.grant is 'once'
+  {
+    version: RECEIPT_VERSION
+    receiptId: randomUUID()
+    action
+    scope
+    actor
+    grant: record.grant
+    grantedAt: record.grantedAt
+    expiresAt: record.expiresAt
+    decisionId: record.decisionId
+  }
+
+module.exports = {
+  RECEIPT_VERSION
+  createGrantStore
+  grant
+  grantOnce
+  grantAlways
+  revoke
+  listGrants
+  listBlocks
+  checkApproval
+  requireReceipt
+}
