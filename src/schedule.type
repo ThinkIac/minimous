@@ -1,0 +1,362 @@
+# minimous.schedule — eventos do dia, conflitos, "o que eu tenho hoje?"
+#
+# Fase 1. O pacote `calendar` é a fonte da verdade dos compromissos;
+# o Minimous não reimplementa calendário — ele lê os eventos do
+# `calendar` e responde por cima:
+# - consome `calendar:event.created/updated/deleted` (contrato em
+#   docs/contracts.md §8, verificado no checkout local do repo
+#   ThinkIac/calendar) e mantém um espelho só de leitura no store;
+# - `dayReady` lista os eventos de um dia e deteta conflitos de
+#   horários sobrepostos, emitindo `minimous:schedule.day.ready`;
+# - `whatDoIHaveToday` responde "o que eu tenho hoje?" em pt-BR.
+#
+# Formatos aceites (o calendar usa nomes diferentes em cada superfície):
+# - evento do catálogo: {eventId, title, startsAt, endsAt, attendeeIds, sourceTaskId?}
+# - linha de calendar_listEvents: {id, title, startAt, endAt, allDay?, status?}
+# - `updated`: {eventId, changedFields, previous, current} — previous e
+#   current trazem SÓ os campos mudados (nomes do catálogo), por isso o
+#   update faz merge sobre o registo guardado, nunca replace.
+# - envelope canônico: quando o barramento entrega o envelope
+#   ({data} ou {payload} com os campos dentro), o conteúdo é
+#   desembrulhado aqui. Aceitar os dois formatos é intencional: o
+#   formato exato que o `on` do kernel entrega ainda está por validar
+#   contra o runtime real (ver docs/contracts.md §8).
+#
+# Dependências injetadas (nunca importadas):
+# - store: createScheduleStore() — o estado (espelho dos eventos).
+# - emit(eventName, payload): função do host que publica o evento no
+#   barramento com envelope canônico (kernel Lógos).
+# - calendarListEvents(input): sink opcional; quando presente (host
+#   com o `calendar` no perfil), `refreshDay` puxa os eventos do dia
+#   do calendar antes de responder. Sem ele, o schedule responde só
+#   com o espelho alimentado pelos eventos do barramento.
+#
+# Fuso horário: os dias são calculados no fuso do dono (default
+# America/Sao_Paulo, o do João). Um evento às 02:00 UTC é dia anterior
+# em São Paulo — o teste prova-o.
+
+EVENTS =
+  DAY_READY: 'minimous:schedule.day.ready'
+
+CALENDAR_EVENTS =
+  CREATED: 'calendar:event.created'
+  UPDATED: 'calendar:event.updated'
+  DELETED: 'calendar:event.deleted'
+
+DEFAULT_TIMEZONE = 'America/Sao_Paulo'
+
+fail = (code, message) ->
+  err = new Error message
+  err.code = code
+  throw err
+
+noop = ->
+
+isNonEmptyString = (value) ->
+  typeof value is 'string' and value.trim().length > 0
+
+# Desembrulha o envelope canônico do kernel quando presente. O `on`
+# pode entregar o envelope ({data} ou {payload}) ou o payload nu —
+# aceitam-se os dois; sem desembrulhar, um evento envelopado seria
+# rejeitado por falta de eventId.
+unwrap = (payload) ->
+  return {} unless payload and typeof payload is 'object'
+  if payload.data and typeof payload.data is 'object' and (payload.data.eventId or payload.data.id)
+    return payload.data
+  if payload.payload and typeof payload.payload is 'object' and (payload.payload.eventId or payload.payload.id)
+    return payload.payload
+  payload
+
+parseInstant = (value, field) ->
+  fail 'SCHEDULE_EVENT_INVALID', "minimous.schedule: #{field} inválido: #{value}." unless typeof value is 'string' and value.length > 0
+  instant = new Date value
+  fail 'SCHEDULE_EVENT_INVALID', "minimous.schedule: #{field} não é uma data ISO válida: #{value}." if Number.isNaN instant.getTime()
+  instant
+
+# Normaliza um evento do calendar (qualquer das superfícies acima)
+# para o registo interno. Campos em falta fora de id/title/startsAt/
+# endsAt são opcionais; fim antes do início é erro.
+normalizeCalendarEvent = (raw) ->
+  data = unwrap raw
+  id = data.eventId or data.id
+  fail 'SCHEDULE_EVENT_INVALID', 'minimous.schedule: evento sem eventId/id.' unless isNonEmptyString id
+  fail 'SCHEDULE_EVENT_INVALID', "minimous.schedule: evento #{id} sem title." unless isNonEmptyString data.title
+  startsAt = parseInstant (data.startsAt or data.startAt), 'startsAt'
+  endsAt = parseInstant (data.endsAt or data.endAt), 'endsAt'
+  fail 'SCHEDULE_EVENT_INVALID', "minimous.schedule: evento #{id} termina antes de começar (#{data.startsAt or data.startAt} > #{data.endsAt or data.endAt})." if endsAt.getTime() < startsAt.getTime()
+  record =
+    id: id
+    title: data.title
+    startsAt: startsAt.toISOString()
+    endsAt: endsAt.toISOString()
+    attendeeIds: data.attendeeIds or []
+    sourceTaskId: data.sourceTaskId or null
+    allDay: Boolean data.allDay
+    status: data.status or 'confirmed'
+    partial: false
+  record
+
+createScheduleStore = ->
+  events: new Map()
+  daysReady: []
+
+getEvent = (store, eventId) -> store.events.get eventId
+
+listAllEvents = (store) ->
+  [...store.events.values()].sort (a, b) ->
+    if a.startsAt < b.startsAt then -1 else if a.startsAt > b.startsAt then 1 else 0
+
+# Aplica um evento do calendar ao espelho. Devolve o registo guardado
+# (ou null quando um deleted não encontrou nada). `updated` faz merge
+# dos campos mudados; quando o evento ainda não está no espelho, guarda
+# um registo parcial com os campos que vieram — o `refreshDay` completa-o
+# no próximo pull do calendar.
+applyCalendarEvent = (store, eventName, payload) ->
+  fail 'SCHEDULE_EVENT_UNKNOWN', "minimous.schedule: evento do calendar desconhecido: #{eventName}. Esperado calendar:event.created/updated/deleted." unless eventName in [CALENDAR_EVENTS.CREATED, CALENDAR_EVENTS.UPDATED, CALENDAR_EVENTS.DELETED]
+  data = unwrap payload
+  if eventName is CALENDAR_EVENTS.CREATED
+    record = normalizeCalendarEvent data
+    store.events.set record.id, record
+    return record
+  if eventName is CALENDAR_EVENTS.DELETED
+    id = data.eventId or data.id
+    fail 'SCHEDULE_EVENT_INVALID', 'minimous.schedule: deleted sem eventId/id.' unless isNonEmptyString id
+    existed = store.events.delete id
+    return null unless existed
+    return {id, deleted: true}
+  # updated — merge dos campos mudados sobre o registo guardado.
+  id = data.eventId or data.id
+  fail 'SCHEDULE_EVENT_INVALID', 'minimous.schedule: updated sem eventId/id.' unless isNonEmptyString id
+  current = data.current or {}
+  existing = store.events.get id
+  unless existing
+    partial = normalizePartialUpdate id, current
+    if partial
+      store.events.set id, partial
+      return partial
+    return null
+  merged = applyChangedFields existing, data.changedFields or [], current
+  store.events.set id, merged
+  merged
+
+# Registo parcial a partir de um `current` incompleto (só os campos
+# mudados). Sem título nem horários não dá para colocar o evento num
+# dia — nesse caso devolve null e o refreshDay resolve-o depois.
+normalizePartialUpdate = (id, current) ->
+  return null unless current and typeof current is 'object'
+  title = current.title
+  startRaw = current.startsAt or current.startAt
+  endRaw = current.endsAt or current.endAt
+  return null unless isNonEmptyString(title) and typeof startRaw is 'string' and typeof endRaw is 'string'
+  startsAt = parseInstant startRaw, 'startsAt'
+  endsAt = parseInstant endRaw, 'endsAt'
+  return null if endsAt.getTime() < startsAt.getTime()
+  record =
+    id: id
+    title: title
+    startsAt: startsAt.toISOString()
+    endsAt: endsAt.toISOString()
+    attendeeIds: current.attendeeIds or []
+    sourceTaskId: current.sourceTaskId or null
+    allDay: Boolean current.allDay
+    status: current.status or 'confirmed'
+    partial: true
+  record
+
+# Aplica os campos de `current` listados em `changedFields` sobre o
+# registo guardado. Campo sem valor em `current` não apaga o antigo.
+applyChangedFields = (existing, changedFields, current) ->
+  updated = {existing...}
+  for field in changedFields
+    catalogField = field
+    value = current[catalogField]
+    continue unless value isnt undefined and value isnt null
+    if catalogField is 'startsAt' or catalogField is 'startAt'
+      updated.startsAt = parseInstant(value, 'startsAt').toISOString()
+    else if catalogField is 'endsAt' or catalogField is 'endAt'
+      updated.endsAt = parseInstant(value, 'endsAt').toISOString()
+    else if catalogField is 'title'
+      updated.title = value
+    else if catalogField is 'attendeeIds'
+      updated.attendeeIds = value
+    else if catalogField is 'status'
+      updated.status = value
+    else if catalogField is 'sourceTaskId'
+      updated.sourceTaskId = value
+  fail 'SCHEDULE_EVENT_INVALID', "minimous.schedule: evento #{existing.id} ficou a terminar antes de começar após o update." if new Date(updated.endsAt).getTime() < new Date(updated.startsAt).getTime()
+  updated
+
+# --- dias e fusos (só Date + Intl, sem dependências) ---
+
+# Offset do fuso num instante, em ms: a diferença entre "a hora local
+# escrita como UTC" e o instante real. Itera-se duas vezes para o
+# cálculo convergir através de uma mudança de DST.
+tzOffsetMs = (timeZone, utcMs) ->
+  dtf = new Intl.DateTimeFormat 'en-US',
+    timeZone: timeZone
+    hour12: false
+    year: 'numeric'
+    month: '2-digit'
+    day: '2-digit'
+    hour: '2-digit'
+    minute: '2-digit'
+    second: '2-digit'
+  parts = {}
+  for part in dtf.formatToParts new Date utcMs
+    parts[part.type] = part.value if part.type isnt 'literal'
+  hour = parseInt parts.hour, 10
+  hour = 0 if hour is 24
+  asUTC = Date.UTC parseInt(parts.year, 10), parseInt(parts.month, 10) - 1, parseInt(parts.day, 10), hour, parseInt(parts.minute, 10), parseInt(parts.second, 10)
+  asUTC - utcMs
+
+# [início, fim) de um dia 'YYYY-MM-DD' no fuso dado, como instantes UTC.
+dayBounds = (date, timeZone = DEFAULT_TIMEZONE) ->
+  fail 'SCHEDULE_DATE_INVALID', "minimous.schedule: date tem de ser YYYY-MM-DD, recebido: #{date}." unless typeof date is 'string' and /^\d{4}-\d{2}-\d{2}$/.test date
+  [year, month, day] = date.split('-').map (n) -> parseInt n, 10
+  midnightUTC = Date.UTC year, month - 1, day, 0, 0, 0
+  start = midnightUTC - tzOffsetMs timeZone, midnightUTC
+  start = midnightUTC - tzOffsetMs timeZone, start
+  nextMidnightUTC = Date.UTC year, month - 1, day + 1, 0, 0, 0
+  end = nextMidnightUTC - tzOffsetMs timeZone, nextMidnightUTC
+  end = nextMidnightUTC - tzOffsetMs timeZone, end
+  {start: new Date(start), end: new Date(end)}
+
+# Data corrente 'YYYY-MM-DD' no fuso dado.
+todayIn = (timeZone = DEFAULT_TIMEZONE) ->
+  new Intl.DateTimeFormat('en-CA', {timeZone, year: 'numeric', month: '2-digit', day: '2-digit'}).format new Date()
+
+# Eventos do dia: os que se sobrepõem a [início, fim) do dia, mesmo que
+# comecem no dia anterior ou acabem no seguinte. Registos parciais sem
+# horários válidos não entram. Ordenados por início e título.
+listDayEvents = (store, date, opts = {}) ->
+  timeZone = opts.timeZone or DEFAULT_TIMEZONE
+  {start, end} = dayBounds date, timeZone
+  startMs = start.getTime()
+  endMs = end.getTime()
+  listAllEvents(store).filter (ev) ->
+    return false if ev.partial and (not ev.startsAt or not ev.endsAt)
+    evStart = new Date(ev.startsAt).getTime()
+    evEnd = new Date(ev.endsAt).getTime()
+    evStart < endMs and evEnd > startMs
+
+# Conflitos: pares de eventos cujos intervalos se sobrepõem. Eventos
+# adjacentes (um acaba quando o outro começa) NÃO conflituam. Um evento
+# de duração zero dentro de outro conta como conflito.
+detectConflicts = (dayEvents) ->
+  sorted = [...dayEvents].sort (a, b) ->
+    if a.startsAt < b.startsAt then -1 else if a.startsAt > b.startsAt then 1 else if a.title < b.title then -1 else 1
+  conflicts = []
+  for i in [0...sorted.length]
+    a = sorted[i]
+    aStart = new Date(a.startsAt).getTime()
+    aEnd = new Date(a.endsAt).getTime()
+    for j in [i + 1...sorted.length]
+      b = sorted[j]
+      bStart = new Date(b.startsAt).getTime()
+      break if bStart >= aEnd
+      bEnd = new Date(b.endsAt).getTime()
+      continue unless aStart < bEnd
+      conflicts.push
+        eventIds: [a.id, b.id]
+        titles: [a.title, b.title]
+        overlapStart: new Date(Math.max aStart, bStart).toISOString()
+        overlapEnd: new Date(Math.min aEnd, bEnd).toISOString()
+  conflicts
+
+formatTime = (iso, timeZone) ->
+  new Intl.DateTimeFormat 'pt-BR',
+    timeZone: timeZone
+    hour: '2-digit'
+    minute: '2-digit'
+    hour12: false
+  .format new Date iso
+
+# Texto em pt-BR para um resumo do dia (o que `whatDoIHaveToday`
+# devolve junto com o resumo estruturado).
+summarizeDay = (summary, timeZone = DEFAULT_TIMEZONE) ->
+  dateLabel = summary.date
+  if summary.events.length is 0
+    return "Em #{dateLabel} não tens eventos."
+  lines = ["Em #{dateLabel} tens #{summary.events.length} #{if summary.events.length is 1 then 'evento' else 'eventos'}:"]
+  for ev in summary.events
+    if ev.allDay
+      lines.push "- #{ev.title} (dia todo)"
+    else
+      lines.push "- #{formatTime ev.startsAt, timeZone}–#{formatTime ev.endsAt, timeZone} #{ev.title}"
+  for conflict in summary.conflicts
+    lines.push "Conflito: \"#{conflict.titles[0]}\" sobrepõe-se a \"#{conflict.titles[1]}\" (#{formatTime conflict.overlapStart, timeZone}–#{formatTime conflict.overlapEnd, timeZone})."
+  lines.join '\n'
+
+# Prepara o dia: lista, deteta conflitos e emite
+# minimous:schedule.day.ready. Não puxa do calendar — usa o espelho
+# alimentado pelos eventos do barramento; para puxar, usar refreshDay.
+dayReady = (store, input = {}, deps = {}) ->
+  emit = deps.emit or noop
+  ownerId = input.ownerId or deps.ownerId
+  fail 'SCHEDULE_OWNER_REQUIRED', 'minimous.schedule: ownerId é obrigatório.' unless isNonEmptyString ownerId
+  timeZone = input.timeZone or deps.timeZone or DEFAULT_TIMEZONE
+  date = input.date or todayIn timeZone
+  events = listDayEvents store, date, {timeZone}
+  conflicts = detectConflicts events
+  summary =
+    ownerId: ownerId
+    date: date
+    eventCount: events.length
+    events: events
+    conflicts: conflicts
+    readyAt: new Date().toISOString()
+  store.daysReady.push summary
+  emit EVENTS.DAY_READY,
+    ownerId: ownerId
+    date: date
+    eventCount: events.length
+    events: events
+    conflicts: conflicts
+    readyAt: summary.readyAt
+  summary
+
+# "O que eu tenho hoje?": dayReady + texto em pt-BR.
+whatDoIHaveToday = (store, input = {}, deps = {}) ->
+  timeZone = input.timeZone or deps.timeZone or DEFAULT_TIMEZONE
+  input = {input..., date: input.date or todayIn(timeZone)}
+  summary = dayReady store, input, deps
+  {summary..., text: summarizeDay summary, timeZone}
+
+# Puxa os eventos do dia do calendar (sink injetado) para o espelho e
+# responde com dayReady. Sem sink, é só dayReady. O sink recebe o
+# filtro {filters: {from, to}} no formato da tool calendar_listEvents e
+# devolve {events: [...]} ou a lista direta.
+refreshDay = (store, input = {}, deps = {}) ->
+  calendarListEvents = deps.calendarListEvents or null
+  timeZone = input.timeZone or deps.timeZone or DEFAULT_TIMEZONE
+  date = input.date or todayIn timeZone
+  if calendarListEvents
+    {start, end} = dayBounds date, timeZone
+    result = await calendarListEvents {filters: {from: start.toISOString(), to: end.toISOString()}}
+    rows = if Array.isArray result then result else result?.events or []
+    for row in rows
+      try
+        record = normalizeCalendarEvent row
+        store.events.set record.id, record
+      catch
+        continue
+  dayReady store, {input..., date}, deps
+
+module.exports = {
+  EVENTS
+  CALENDAR_EVENTS
+  DEFAULT_TIMEZONE
+  createScheduleStore
+  getEvent
+  listAllEvents
+  applyCalendarEvent
+  normalizeCalendarEvent
+  dayBounds
+  todayIn
+  listDayEvents
+  detectConflicts
+  summarizeDay
+  dayReady
+  whatDoIHaveToday
+  refreshDay
+}

@@ -1,0 +1,434 @@
+# minimous — ponto de entrada do pacote
+#
+# Fases 0–4 (unificado 2026-12-06). Regista o módulo no host Lógos e
+# liga todos os módulos: fundação (Fase 0: session, identity,
+# governance), memória e calendário (Fase 1: memory, schedule),
+# briefing/inbox/reminders (Fase 2), proatividade/docs/conhecimento
+# (Fase 3: proactive, docs, knowledge) e metas/voz/feed (Fase 4:
+# goals, voice, feed). Nada da Fase 5 (reservas/compras) entra aqui.
+#
+# O pacote NÃO importa 'logos' no topo: o host é injetado em
+# provideMinimous(host). Sem host, os módulos puros continuam usáveis
+# diretamente (require './session', './identity', './governance',
+# './memory', './schedule', './briefing', './inbox', './reminders',
+# './proactive', './docs', './knowledge', './goals', './voice',
+# './feed') — é assim que os testes correm, sem runtime.
+#
+# No host, os eventos saem pelo barramento com envelope canônico: o
+# `emit` aqui delega para host.dispatchEvent quando existe e, se não
+# existir, para host.emit. Sem nenhum dos dois, os eventos ficam
+# registados no log do host e nada é despachado em silêncio.
+#
+# Eventos do calendar: quando o host (ou o `logos` do kernel) expõe
+# `on`, o módulo subscreve `calendar:event.created/updated/deleted` e
+# encaminha cada evento para o schedule de TODAS as instâncias vivas
+# (o payload do calendar não traz ownerId — um perfil tem um dono).
+# Sem `on`, o schedule continua a funcionar via applyCalendarEvent e
+# refreshDay; a subscrição automática é que fica por ligar (ver
+# docs/contracts.md §8).
+#
+# Decisões do merge (ver relatório de integração):
+# - Um só conjunto de ajudantes de proxy (`getProxySafe` + `firstFn`
+#   + `wrapFn`, da Fase 2 — o mais geral): resolve o primeiro método
+#   existente de uma lista de candidatos, ligado ao proxy, sem
+#   rebentar quando o pacote não está instalado. Substitui o
+#   `resolveProxyMethod` da Fase 1 e o `bindFirstMethod` da Fase 3,
+#   que faziam o mesmo com nomes diferentes.
+# - As listas de candidatos são a UNIÃO das 4 fases (a variante mais
+#   defensiva): p. ex. o calendar aceita `listEvents`,
+#   `calendar_listEvents`, `getEvents` e `list` em todo o lado.
+# - Em `api.createMinimous`, os adaptadores do host entram primeiro e
+#   as opções explícitas do chamador sobrepõem-se (padrão da Fase 3);
+#   só o barramento e os sinks do host (`emit`, `memoryRemember`,
+#   `memoryForget`, `calendarListEvents`, `hostGovernance`) vencem
+#   sempre, porque a instância criada pelo host tem de despachar no
+#   barramento do host.
+# - O `scheduleReminder` da Fase 4 (check-in das metas) já não fica a
+#   null: por omissão cria um lembrete no `minimous.reminders` (Fase 2)
+#   — era o buraco que a Fase 4 deixou aberto por o reminders ainda
+#   não existir nesse staging. Um `scheduleReminder` injetado continua
+#   a vencer o omisso.
+
+session = require './session.cjs'
+identity = require './identity.cjs'
+governance = require './governance.cjs'
+memory = require './memory.cjs'
+schedule = require './schedule.cjs'
+briefing = require './briefing.cjs'
+inbox = require './inbox.cjs'
+reminders = require './reminders.cjs'
+proactive = require './proactive.cjs'
+docs = require './docs.cjs'
+knowledge = require './knowledge.cjs'
+goals = require './goals.cjs'
+voice = require './voice.cjs'
+feed = require './feed.cjs'
+
+PACKAGE_NAME = 'minimous'
+PACKAGE_VERSION = '0.2.0'
+
+# Devolve o proxy de um pacote sem rebentar quando o host não tem
+# getProxy ou o pacote não está instalado.
+getProxySafe = (host, name) ->
+  return null unless host and typeof host.getProxy is 'function'
+  try
+    host.getProxy name
+  catch
+    null
+
+# Devolve o primeiro método existente do proxy, ligado a ele (para o
+# `this` não se perder). Sem proxy ou sem método, devolve null.
+firstFn = (proxy, names) ->
+  return null unless proxy
+  for name in names
+    fn = proxy[name]
+    return fn.bind proxy if typeof fn is 'function'
+  null
+
+# Envolve uma função de proxy para receber sempre um só objeto de
+# entrada (a forma que os módulos do Minimous usam).
+wrapFn = (fn) ->
+  if fn then ((input) -> fn input) else null
+
+# Cria uma instância do Minimous para um dono. É a fábrica usada pelo
+# host e pelos testes: sem efeitos externos, só estado em memória.
+createMinimous = (options = {}) ->
+  ownerId = options.ownerId
+  throw new Error 'minimous: ownerId é obrigatório.' unless typeof ownerId is 'string' and ownerId.length > 0
+  emit = options.emit or (->)
+  memoryRemember = options.memoryRemember or null
+  memoryForget = options.memoryForget or null
+  calendarListEvents = options.calendarListEvents or null
+  hostGovernance = options.hostGovernance or null
+  sessionStore = session.createSessionStore()
+  grantStore = governance.createGrantStore()
+  memoryStore = memory.createMemoryStore()
+  scheduleStore = schedule.createScheduleStore()
+  briefingStore = briefing.createBriefingStore()
+  inboxStore = inbox.createInboxStore()
+  reminderStore = reminders.createReminderStore()
+  suggestionStore = proactive.createSuggestionStore ownerId
+  docStore = docs.createDocStore ownerId
+  goalStore = goals.createGoalStore()
+  voiceStore = voice.createVoiceStore()
+  feedStore = feed.createFeedStore()
+  ident = identity.createIdentity options.owner or {id: ownerId, displayName: ownerId}
+  timeZone = ident.preferences.timezone or schedule.DEFAULT_TIMEZONE
+  session.ensureDefault sessionStore, ownerId
+  # O merge da sessão promove factos via sink; marcar esses factos no
+  # memoryStore evita que a consolidação diária os re-promova. Só se
+  # marca quando o sink correu — sem sink, nada é marcado.
+  trackedRemember = null
+  if memoryRemember
+    trackedRemember = (fact) ->
+      await memoryRemember fact
+      memory.notePromoted memoryStore, fact
+  memoryDeps = {emit, memoryRemember: trackedRemember, memoryForget, ownerId}
+  scheduleDeps = {emit, calendarListEvents, ownerId, timeZone}
+  briefingSources = options.briefingSources or null
+  inboxSenders = options.inboxSenders or null
+  flowsAdapter = options.flows or null
+  generateContent = options.generateContent or null
+  saveFile = options.saveFile or null
+  searchFiles = options.searchFiles or null
+  searchNotes = options.searchNotes or null
+  searchSemantic = options.searchSemantic or null
+  synthesizeSpeech = options.synthesizeSpeech or null
+  feedInterests = options.feedInterests or []
+  # O requireReceipt da instância é o que o inbox e o proactive usam
+  # para enviar/executar: a governança decide (host) ou o registo
+  # local fail-closed (sem host).
+  requireReceiptFn = (input) -> governance.requireReceipt grantStore, input, hostGovernance
+  # Execução de uma sugestão aprovada: sem executor injetado, a ação
+  # é despachada no barramento com o receiptId — o pacote destino é
+  # que a executa. O recibo já foi exigido antes de chegar aqui.
+  executeAction = options.executeAction or ((suggestion, receipt) ->
+    emit suggestion.action,
+      suggestionId: suggestion.id
+      scope: suggestion.scope
+      payload: suggestion.payload
+      receiptId: receipt.receiptId
+  )
+  proactiveDeps = {emit, requireReceipt: requireReceiptFn, execute: executeAction}
+  docsDeps = {emit, generateContent, saveFile}
+  knowledgeDeps = {searchFiles, searchNotes, searchSemantic}
+  # Check-in das metas (Fase 4) → lembrete no reminders (Fase 2):
+  # por omissão, o lembrete é criado no store local (e agendado no
+  # flows quando houver adaptador). Um sink injetado vence o omisso.
+  scheduleReminder = options.scheduleReminder or ((reminder) ->
+    reminders.createReminder reminderStore,
+      {ownerId: reminder.ownerId or ownerId, text: reminder.text, dueAt: reminder.dueAt},
+      {flows: flowsAdapter}
+  )
+  {
+    package: PACKAGE_NAME
+    version: PACKAGE_VERSION
+    ownerId
+    identity: ident
+    sessionStore
+    grantStore
+    memoryStore
+    scheduleStore
+    briefingStore
+    inboxStore
+    reminderStore
+    suggestionStore
+    docStore
+    goalStore
+    voiceStore
+    feedStore
+    emit
+    memoryRemember
+    memoryForget
+    calendarListEvents
+    hostGovernance
+    timeZone
+    synthesizeSpeech
+    scheduleReminder
+    # Atalhos ligados à instância (o store já vai dentro).
+    ensureDefault: -> session.ensureDefault sessionStore, ownerId
+    getDefault: -> session.getDefault sessionStore
+    getSession: (sessionId) -> session.getSession sessionStore, sessionId
+    listSessions: -> session.listSessions sessionStore
+    branch: (input) -> session.branch sessionStore, input, {emit}
+    appendContext: (sessionId, entry) -> session.appendContext sessionStore, sessionId, entry
+    merge: (sessionId) -> session.merge sessionStore, sessionId, {emit, memoryRemember: trackedRemember}
+    closeSession: (sessionId) -> session.closeSession sessionStore, sessionId
+    deleteSession: (sessionId) -> session.deleteSession sessionStore, sessionId
+    requireReceipt: (input) -> governance.requireReceipt grantStore, input, hostGovernance
+    grantOnce: (input) -> governance.grantOnce grantStore, input
+    grantAlways: (input) -> governance.grantAlways grantStore, input
+    revokeGrant: (grantId) -> governance.revoke grantStore, grantId
+    listGrants: -> governance.listGrants grantStore
+    listBlocks: -> governance.listBlocks grantStore
+    # Fase 1 — memória.
+    consolidateMemory: (input) -> memory.consolidate memoryStore, {input..., ownerId}, memoryDeps
+    consolidateSessionSummary: (summary) -> memory.consolidateSession memoryStore, summary, memoryDeps
+    listPromotedFacts: -> memory.listPromoted memoryStore
+    hasPromotedFact: (text) -> memory.hasFact memoryStore, text
+    forgetFact: (text) -> memory.forgetFact memoryStore, text, {memoryForget}
+    listConsolidations: -> memory.listConsolidations memoryStore
+    # Fase 1 — calendário.
+    applyCalendarEvent: (eventName, payload) -> schedule.applyCalendarEvent scheduleStore, eventName, payload
+    getCalendarEvent: (eventId) -> schedule.getEvent scheduleStore, eventId
+    listDayEvents: (date, opts) -> schedule.listDayEvents scheduleStore, date, {timeZone, opts...}
+    dayReady: (input) -> schedule.dayReady scheduleStore, {input..., ownerId}, scheduleDeps
+    whatDoIHaveToday: (input) -> schedule.whatDoIHaveToday scheduleStore, {input..., ownerId}, scheduleDeps
+    refreshDay: (input) -> schedule.refreshDay scheduleStore, {input..., ownerId}, scheduleDeps
+    # Fase 2 — briefing, inbox, reminders.
+    generateBriefing: (input = {}) -> briefing.generateBriefing briefingStore, {input..., ownerId}, {emit, sources: briefingSources}
+    listBriefings: -> briefing.listBriefings briefingStore
+    triageInbox: (item) -> inbox.triage inboxStore, {item..., ownerId}, {emit}
+    listInbox: -> inbox.listTriaged inboxStore
+    sendInboxReply: (itemId, text) -> inbox.sendReply inboxStore, itemId, text, {requireReceipt: requireReceiptFn, senders: inboxSenders}
+    createReminder: (input) -> reminders.createReminder reminderStore, {input..., ownerId}, {flows: flowsAdapter}
+    listReminders: -> reminders.listReminders reminderStore
+    checkRemindersDue: (now) -> reminders.checkDue reminderStore, now or new Date(), {emit, ownerId, flows: flowsAdapter}
+    cancelReminder: (reminderId) -> reminders.cancelReminder reminderStore, reminderId, {flows: flowsAdapter}
+    # Fase 3 — proatividade (observar → sugerir → agir com aprovação).
+    observe: (event) -> proactive.observe suggestionStore, event, {emit}
+    suggest: (input) -> proactive.suggest suggestionStore, input, {emit}
+    resolveSuggestion: (suggestionId, decision) -> proactive.resolve suggestionStore, suggestionId, decision, proactiveDeps
+    getSuggestion: (suggestionId) -> proactive.getSuggestion suggestionStore, suggestionId
+    listSuggestions: -> proactive.listSuggestions suggestionStore
+    listPendingSuggestions: -> proactive.listPending suggestionStore
+    suggestDeviceAction: (input) -> proactive.suggestDeviceAction suggestionStore, input, {emit}
+    # Fase 3 — documentos (orquestra agent.call_llm + file-manager).
+    createDoc: (input) -> docs.createDoc docStore, input, docsDeps
+    editDoc: (docId, input) -> docs.editDoc docStore, docId, input, docsDeps
+    getDoc: (docId) -> docs.getDoc docStore, docId
+    listDocs: -> docs.listDocs docStore
+    # Fase 3 — busca unificada (file-manager + notebook + embeddings).
+    searchKnowledge: (query) -> knowledge.search query, knowledgeDeps
+    # Fase 4 — goals: metas, progresso, check-ins, ligação a tasks.
+    createGoal: (input) -> goals.createGoal goalStore, {input..., ownerId}, {emit}
+    getGoal: (goalId) -> goals.getGoal goalStore, goalId
+    listGoals: (status) -> goals.listGoals goalStore, status
+    recordGoalProgress: (goalId, input) -> goals.recordProgress goalStore, goalId, input, {emit}
+    completeGoal: (goalId) -> goals.completeGoal goalStore, goalId, {emit}
+    linkGoalTask: (goalId, taskId) -> goals.linkTask goalStore, goalId, taskId
+    onTaskEvent: (event) -> goals.onTaskEvent goalStore, event, {emit}
+    checkInGoal: (goalId) -> goals.checkIn goalStore, goalId, {scheduleReminder}
+    listPendingCheckIns: -> goals.listPendingCheckIns goalStore
+    # Fase 4 — voice: narração do briefing e escuta.
+    narrateBriefing: (briefing, voiceName) -> voice.narrateBriefing voiceStore, briefing, {emit, ownerId, synthesizeSpeech, voice: voiceName or ident.preferences.voice}
+    receiveTranscript: (input) -> voice.receiveTranscript voiceStore, input, {}
+    listNarrations: -> voice.listNarrations voiceStore
+    listVoiceCommands: -> voice.listCommands voiceStore
+    # Fase 4 — feed: curadoria do workspace.
+    curateFeed: (signals, limit) -> feed.curate feedStore, signals, {emit, ownerId, interests: feedInterests, limit}
+    listCuratedFeed: -> feed.listCurated feedStore
+  }
+
+# Adaptadores do host (Fase 2) — mapeiam os proxies dos pacotes para
+# as funções que os módulos recebem por injeção. O Minimous nunca
+# importa outro pacote: pede o proxy ao host e, se o método não
+# existir, a fonte fica a null e o módulo assinala-a como indisponível
+# (nunca inventa dados). Os nomes de método aqui são os esperados nos
+# pacotes do workspace — por validar contra o runtime real (ver
+# docs/contracts.md §9–§11): se um pacote expuser outro nome, basta
+# acrescentá-lo à lista de candidatos.
+buildBriefingSources = (host) ->
+  github = getProxySafe host, 'github'
+  tasks = getProxySafe host, 'tasks'
+  calendar = getProxySafe host, 'calendar'
+  gov = getProxySafe host, 'cognitive-governance'
+  {
+    pullRequests: wrapFn firstFn github, ['listPullRequests', 'searchPullRequests', 'list']
+    ciRuns: wrapFn firstFn github, ['listWorkflowRuns', 'listCheckRuns', 'listRuns']
+    tasks: wrapFn firstFn tasks, ['listTasks', 'list']
+    calendarEvents: wrapFn firstFn calendar, ['listEvents', 'calendar_listEvents', 'getEvents', 'list']
+    pendingApprovals: wrapFn firstFn gov, ['listPending', 'listPendingApprovals', 'pending']
+  }
+
+buildInboxSenders = (host) ->
+  email = getProxySafe host, 'email-manager'
+  whatsapp = getProxySafe host, 'whatsapp-manager'
+  instagram = getProxySafe host, 'instagram-suite'
+  {
+    email: wrapFn firstFn email, ['send', 'sendEmail']
+    whatsapp: wrapFn firstFn whatsapp, ['sendMessage', 'send']
+    instagram: wrapFn firstFn instagram, ['sendDirectMessage', 'sendMessage', 'send']
+  }
+
+buildFlowsAdapter = (host) ->
+  flows = getProxySafe host, 'flows'
+  # Nomes locais com sufixo Fn: `schedule` é o módulo do calendário
+  # (require no topo) e o compilador reutilizaria essa variável.
+  scheduleFn = firstFn flows, ['schedule', 'createFlow', 'run']
+  cancelFn = firstFn flows, ['cancel', 'cancelFlow']
+  {
+    schedule: if scheduleFn then ((job) -> scheduleFn job) else null
+    cancel: if cancelFn then ((reminderId) -> cancelFn reminderId) else null
+  }
+
+provideMinimous = (host) ->
+  ###
+  @register module minimous
+  @context capability
+  ###
+  instances = new Map()
+  emit = (eventName, payload) ->
+    if host and typeof host.dispatchEvent is 'function'
+      host.dispatchEvent eventName, payload
+    else if host and typeof host.emit is 'function'
+      host.emit eventName, payload
+    else if host and typeof host.log is 'function'
+      host.log "[minimous] sem barramento para #{eventName}"
+    return
+  memoryRemember = null
+  memoryRememberFn = firstFn getProxySafe(host, 'memory'), ['remember']
+  if memoryRememberFn
+    memoryRemember = (fact) -> memoryRememberFn fact
+  memoryForget = null
+  memoryForgetFn = firstFn getProxySafe(host, 'memory'), ['forget']
+  if memoryForgetFn
+    memoryForget = (fact) -> memoryForgetFn fact
+  calendarListEvents = null
+  calendarListFn = firstFn getProxySafe(host, 'calendar'), ['listEvents', 'calendar_listEvents', 'getEvents', 'list']
+  if calendarListFn
+    calendarListEvents = (input) -> calendarListFn input
+  hostGovernance = null
+  gov = getProxySafe host, 'cognitive-governance'
+  if gov and typeof gov.requestApproval is 'function'
+    hostGovernance = gov
+  briefingSources = buildBriefingSources host
+  inboxSenders = buildInboxSenders host
+  flowsAdapter = buildFlowsAdapter host
+  # Fase 3 — adaptadores do host (só via proxies, nunca import direto).
+  # Cada adaptador é opcional: sem o pacote no perfil, a função fica
+  # null e o módulo degrada (docs sem file-manager regista sem path;
+  # knowledge sem uma fonte ignora-a; sem nenhuma, a busca recusa).
+  generateContent = null
+  saveFile = null
+  searchFiles = null
+  searchNotes = null
+  searchSemantic = null
+  callLlm = firstFn getProxySafe(host, 'agent'), ['call_llm']
+  if callLlm
+    generateContent = (prompt) ->
+      result = await callLlm {prompt}
+      if typeof result is 'string' then result else result?.text or result?.content or null
+  saveFile = firstFn getProxySafe(host, 'file-manager'), ['writeFile', 'save', 'createFile', 'write']
+  searchFiles = firstFn getProxySafe(host, 'file-manager'), ['search', 'searchFiles', 'find']
+  searchNotes = firstFn getProxySafe(host, 'notebook'), ['search', 'searchNotes', 'find']
+  searchSemantic = firstFn getProxySafe(host, 'embeddings'), ['search', 'semanticSearch', 'query']
+  # Fase 4 — TTS do pacote `elevenlabs`. O nome exato da tool varia
+  # com a versão do pacote, por isso resolve-se por ordem de nomes
+  # conhecidos e devolve-se null se nenhum existir: sem TTS, a
+  # narração falha com erro explícito (ver voice.type) em vez de
+  # fingir que narrou. Confirmar o nome real quando o pacote estiver
+  # instalado no perfil (ver docs/contracts.md §16).
+  synthesizeSpeech = firstFn getProxySafe(host, 'elevenlabs'), ['synthesizeSpeech', 'textToSpeech', 'speak', 'tts']
+  # Subscrição dos eventos do calendar (Fase 1): `on` pode vir do host
+  # ou do `logos` do kernel. Sem nenhum dos dois, regista-se o facto no
+  # log e o schedule fica a depender de applyCalendarEvent/refreshDay.
+  calendarOffs = []
+  subscribeCalendar = ->
+    onFn = null
+    if host and typeof host.on is 'function'
+      onFn = host.on.bind host
+    else
+      try
+        onFn = require('logos').on
+      catch
+        onFn = null
+    return unless typeof onFn is 'function'
+    subscribeOne = (eventName) ->
+      try
+        unsubscribe = onFn eventName, (payload) ->
+          instances.forEach (instance) ->
+            try
+              instance.applyCalendarEvent eventName, payload
+            catch err
+              host.log "[minimous] falha a aplicar #{eventName}: #{err.message}" if host and typeof host.log is 'function'
+          return
+        calendarOffs.push unsubscribe if typeof unsubscribe is 'function'
+      catch err
+        host.log "[minimous] sem subscrição de #{eventName}: #{err.message}" if host and typeof host.log is 'function'
+      return
+    for eventName in [schedule.CALENDAR_EVENTS.CREATED, schedule.CALENDAR_EVENTS.UPDATED, schedule.CALENDAR_EVENTS.DELETED]
+      subscribeOne eventName
+    return
+  subscribeCalendar()
+  {
+    name: PACKAGE_NAME
+    phase: 'wire'
+    requires: []
+    start: ->
+      return
+    close: ->
+      for unsubscribe in calendarOffs
+        try
+          unsubscribe()
+        catch
+          continue
+      calendarOffs = []
+      instances.clear()
+      return
+    api: {
+      createMinimous: (options = {}) ->
+        instance = createMinimous {briefingSources, inboxSenders, flows: flowsAdapter, generateContent, saveFile, searchFiles, searchNotes, searchSemantic, synthesizeSpeech, options..., emit, memoryRemember, memoryForget, calendarListEvents, hostGovernance}
+        instances.set instance.ownerId, instance
+        instance
+      getMinimous: (ownerId) -> instances.get ownerId
+      session
+      identity
+      governance
+      memory
+      schedule
+      briefing
+      inbox
+      reminders
+      proactive
+      docs
+      knowledge
+      goals
+      voice
+      feed
+    }
+    install: ->
+      return
+  }
+
+module.exports = {createMinimous, provideMinimous, createRuntimeModule: provideMinimous, session, identity, governance, memory, schedule, briefing, inbox, reminders, proactive, docs, knowledge, goals, voice, feed, PACKAGE_NAME, PACKAGE_VERSION}
